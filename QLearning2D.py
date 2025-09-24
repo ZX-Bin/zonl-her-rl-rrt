@@ -396,16 +396,22 @@ def get_DZ(data,medians,zones,depth,normalized=True):
         #DZ_normalized=1
         return DZ_normalized
 
-def environment(allstateActions,state,newstate, goal_zone):
-    #print(2)
-    if allstateActions[state,newstate] != -1000:
+def environment(allstateActions, state, newstate, goal_zone, goal_reward=100.0, step_penalty=1.0, invalid_penalty=-100.0):
+    """
+    参数化环境奖励：
+    - 合法非终止：allStateActions[state, newstate] - step_penalty
+    - 到达目标：+goal_reward
+    - 非法转移：invalid_penalty
+    兼容旧调用：若只传4个参数，使用默认值。
+    """
+    if allstateActions[state, newstate] != -1000:
         if newstate == goal_zone:
-            reward= +1000
+            reward = float(goal_reward)
         else:
-            reward= allstateActions[state,newstate] -1e3
+            reward = float(allstateActions[state, newstate]) - float(step_penalty)
     else:
-            reward= -1000
-    return newstate,reward
+        reward = float(invalid_penalty)
+    return newstate, reward
 
 def choose_random_index_non_zero(matrix):
     if all(element9==0 for element9 in matrix):
@@ -444,7 +450,12 @@ def train(max_depth, episodes, alpha, gamma, epsilon, allStateActions, goal):
             else:
                 A = int(random.randint(0, num_states-1))
             newState, reward = environment(allStateActions, state, A, goal)
-            Q[state, newState] = Q[state, newState]+ alpha*(reward + gamma*max(Q[newState]) - Q[state, newState])
+            # 终止不自举：到达目标时不加 gamma*maxQ
+            if newState == goal:
+                target = reward
+            else:
+                target = reward + gamma * max(Q[newState])
+            Q[state, newState] = Q[state, newState] + alpha * (target - Q[state, newState])
             state = newState
             policy = policyImprovementUsing(Q)
             Rwr += reward
@@ -472,36 +483,38 @@ def distances(zones,goal,normalized=True):
     
     return distances
 
-def setReward(adjacency_matrix, DZ_normalized,distances_norm,depth):
+def setReward(adjacency_matrix, DZ_values, distances_norm, depth, density_w=5.0, distance_w=5.0, normalize_density=True):
+    """
+    统一奖励尺度：对合法转移给予轻微负向 shaping（密度与距离），避免巨大数值淹没学习信号。
+    - 非法转移依旧以 -1000 标识（由 environment 决定实际惩罚）。
+    - DZ_values 如未归一化，内部可选归一化到 [0,1]。
+    - distances_norm 预期在 [0,1]，直接使用。
+    """
+    import numpy as np
+    from sklearn.preprocessing import MinMaxScaler
+
+    def _norm(arr):
+        arr = np.array(arr, dtype=float).reshape(-1, 1)
+        return MinMaxScaler().fit_transform(arr).flatten()
+
+    DZ_use = _norm(DZ_values) if normalize_density else np.array(DZ_values, dtype=float)
+    dist_use = np.array(distances_norm, dtype=float)
 
     if depth == 2:
-        allStateActions = np.full((4, 4), -1000,dtype=float)
-        #Obtain allstateActions
-        for i in range(len(allStateActions)):
-            for j in range(len(allStateActions)):
-                if adjacency_matrix[i,j]==1:
-                    allStateActions[i,j]= -0* DZ_normalized[j] -1e3*distances_norm[j]
+        n = 4
+    elif depth == 3:
+        n = 8
+    elif depth == 4:
+        n = 16
+    else:
+        raise ValueError("Unsupported depth")
 
-        return allStateActions
-    
-    if depth == 3:
-        allStateActions = np.full((8, 8), -1000,dtype=float)
-        #Obtain allstateActions
-        for i in range(len(allStateActions)):
-            for j in range(len(allStateActions)):
-                if adjacency_matrix[i,j]==1:
-                    allStateActions[i,j]= - 5* DZ_normalized[j] - 5 *distances_norm[j]
-        return allStateActions
-
-    if depth == 4:
-        allStateActions = np.full((16, 16), -1000,dtype=float)
-        #Obtain allstateActions
-        for i in range(len(allStateActions)):
-            for j in range(len(allStateActions)):
-                if adjacency_matrix[i,j]==1:
-                    
-                    allStateActions[i,j]= -0* DZ_normalized[j] - 1e10*distances_norm[j]
-        return allStateActions
+    allStateActions = np.full((n, n), -1000.0, dtype=float)
+    for i in range(n):
+        for j in range(n):
+            if adjacency_matrix[i, j] == 1:
+                allStateActions[i, j] = - density_w * DZ_use[j] - distance_w * dist_use[j]
+    return allStateActions
     
 def get_final_policy(depth,Q,policy):
     numStates = 2**(depth)

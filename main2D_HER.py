@@ -129,7 +129,8 @@ for run in range(1, num_runs + 1):
     startHER = time.time()
     Q_by_goal, policy_her, Reward_her = train_with_her(
         depth, episodes, alpha, gamma, epsilon, AllStateActions, goalZone,
-        her_k=4, her_strategy="future", csv_path="her_reward_vs_episode.csv", verbose=False)
+        her_k=8, her_strategy="future+final", csv_path="her_reward_vs_episode.csv", verbose=False,
+        epsilon_end=0.05, step_penalty=1.0, goal_reward=100.0, invalid_penalty=-100.0)
     endHER = time.time()
 
     # 模拟一次路径（记录RRT时间/成功）

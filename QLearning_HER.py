@@ -22,6 +22,12 @@ def _init_random_policy(num_states: int) -> np.ndarray:
     return policy
 
 
+def _linear_decay(eps_start: float, eps_end: float, cur_step: int, total_steps: int) -> float:
+    """线性衰减探索率。"""
+    frac = min(1.0, max(0.0, cur_step / max(1, total_steps)))
+    return eps_start + (eps_end - eps_start) * frac
+
+
 def get_final_policy_for_goal(depth: int, Q_by_goal: Dict[int, np.ndarray], goal: int) -> np.ndarray:
     """
     根据指定 goal（目标区块）从 Q_by_goal 中导出最终策略。
@@ -41,10 +47,14 @@ def train_with_her(max_depth: int,
                    epsilon: float,
                    allStateActions: np.ndarray,
                    goal: int,
-                   her_k: int = 4,
-                   her_strategy: str = "future",
+                   her_k: int = 8,
+                   her_strategy: str = "future+final",
                    csv_path: str = "her_reward_vs_episode.csv",
-                   verbose: bool = True) -> Tuple[Dict[int, np.ndarray], np.ndarray, List[float]]:
+                   verbose: bool = True,
+                   epsilon_end: float = 0.05,
+                   step_penalty: float = 1.0,
+                   goal_reward: float = 100.0,
+                   invalid_penalty: float = -100.0) -> Tuple[Dict[int, np.ndarray], np.ndarray, List[float]]:
     """
     使用 HER(事后经验回放) 的基于目标 Q 学习（表格型）。
 
@@ -72,15 +82,23 @@ def train_with_her(max_depth: int,
         state = random.randint(0, num_states - 1)
         episode_traj: List[Tuple[int, int, int]] = []  # (s, a, s')
         ep_reward = 0.0
+        eps_t = _linear_decay(epsilon, epsilon_end, ep, episodes - 1)
 
         # 在线更新主目标的 Q，并收集轨迹
         while True:
-            A = _epsilon_greedy_action(policy_main, state, num_states, epsilon)
-            newState, reward = environment(allStateActions, state, A, goal)
+            A = _epsilon_greedy_action(policy_main, state, num_states, eps_t)
+            newState, reward = environment(allStateActions, state, A, goal,
+                                           goal_reward=goal_reward,
+                                           step_penalty=step_penalty,
+                                           invalid_penalty=invalid_penalty)
 
-            # Q 更新（针对主目标）
+            # Q 更新（针对主目标，终止不自举）
             Qm = Q_by_goal[goal]
-            Qm[state, newState] = Qm[state, newState] + alpha * (reward + gamma * max(Qm[newState]) - Qm[state, newState])
+            if newState == goal:
+                target = reward
+            else:
+                target = reward + gamma * max(Qm[newState])
+            Qm[state, newState] = Qm[state, newState] + alpha * (target - Qm[state, newState])
 
             # 轨迹存储
             episode_traj.append((state, A, newState))
@@ -92,23 +110,34 @@ def train_with_her(max_depth: int,
             if newState == goal:
                 break
 
-        # HER 回放：对每个时间步，从后续访问到的状态中采样 her_k 个作为伪目标 g'
-        if her_strategy == "future" and len(episode_traj) > 0:
+        # HER 回放：future / final / future+final
+        if len(episode_traj) > 0:
+            final_goal = episode_traj[-1][2]
             for t, (s_t, a_t, s_tp1) in enumerate(episode_traj):
-                future_states = [stp1 for (_, _, stp1) in episode_traj[t:]]
-                if len(future_states) == 0:
-                    continue
-                k = min(her_k, len(future_states))
-                goals_sample = random.sample(future_states, k)
+                goals_sample: List[int] = []
+                if "future" in her_strategy:
+                    future_states = [stp1 for (_, _, stp1) in episode_traj[t:]]
+                    if len(future_states) > 0:
+                        k = min(her_k, len(future_states))
+                        goals_sample.extend(random.sample(future_states, k))
+                if "final" in her_strategy and final_goal not in goals_sample:
+                    goals_sample.append(final_goal)
+
                 for g_prime in goals_sample:
-                    # 按 g' 重构奖励并进行 Q 更新（目标条件化）
-                    ns, r_her = environment(allStateActions, s_t, a_t, g_prime)
+                    ns, r_her = environment(allStateActions, s_t, a_t, g_prime,
+                                            goal_reward=goal_reward,
+                                            step_penalty=step_penalty,
+                                            invalid_penalty=invalid_penalty)
                     Qg = Q_by_goal[g_prime]
-                    Qg[s_t, ns] = Qg[s_t, ns] + alpha * (r_her + gamma * max(Qg[ns]) - Qg[s_t, ns])
+                    if ns == g_prime:
+                        target = r_her  # 终止不自举
+                    else:
+                        target = r_her + gamma * max(Qg[ns])
+                    Qg[s_t, ns] = Qg[s_t, ns] + alpha * (target - Qg[s_t, ns])
 
         reward_per_episode.append(ep_reward)
         if verbose and (ep % max(1, episodes // 10) == 0 or ep == episodes - 1):
-            print(f"[HER] Episode {ep+1}/{episodes}: steps={len(episode_traj)}, reward(main)={ep_reward:.2f}")
+            print(f"[HER] Episode {ep+1}/{episodes}: eps={eps_t:.3f}, steps={len(episode_traj)}, reward(main)={ep_reward:.2f}")
 
     # 写 CSV，便于对比
     try:
